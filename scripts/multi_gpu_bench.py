@@ -6,6 +6,8 @@ import toml
 import argparse
 import subprocess
 import sys
+import shutil
+from pathlib import Path
 
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -38,7 +40,9 @@ Max = 1  # Nb max de requêtes par utilisateur
 N=int(os.environ.get("BENCH_ITERATION", 10))  # Nombre total d'itérations
 MODEL = os.environ.get("BENCH_MODEL", "mistral:7b")
 NUM_GPUS=int(os.environ.get("BENCH_NUM_GPU", 1))
-CHECKPOINT_FILE = f"measure/data/checkpoint_{MODEL}.json"
+SAFE_MODEL = MODEL.replace('/', '_').replace(':', '-')
+CHECKPOINT_FILE = f"measure/data/checkpoint_{SAFE_MODEL}.json"
+ENGINE = os.environ.get("BENCH_INFERENCE_ENGINE", "ollama").lower()
 print_lock = threading.Lock()
 def save_intermediate_raw_latencies(current_results):
     """Sauvegarde les latences brutes accumulées jusqu'à présent dans le CSV."""
@@ -60,15 +64,57 @@ def save_intermediate_raw_latencies(current_results):
 
     df_raw = pd.DataFrame(raw_data)
     os.makedirs("./measure/data", exist_ok=True)
-    raw_csv_path = f"./measure/data/raw_latencies_{MODEL}.csv"
+    raw_csv_path = f"./measure/data/raw_latencies_{SAFE_MODEL}.csv"
     df_raw.to_csv(raw_csv_path, index=False)
     log_message(f"[Sauvegarde intermédiaire] Données brutes mises à jour dans {raw_csv_path}")
 
 
 
 
+def get_agent_model_tag(model_name: str) -> str:
+    """Extrait le tag de modèle utilisé pour les répertoires agent_env."""
+    clean = model_name.split("::")[0] if "::" in model_name else model_name
+    return clean.replace('/', '_').replace(':', '-')
+
+def has_valid_patches(preds_path: Path) -> bool:
+    """Vérifie qu'au moins un patch réel et non vide a été produit par l'agent."""
+    try:
+        with open(preds_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return any(bool(item.get("model_patch", "").strip()) for item in data)
+        elif isinstance(data, dict):
+            return any(
+                isinstance(item, dict) and bool(item.get("model_patch", "").strip())
+                for item in data.values()
+            )
+    except Exception:
+        return False
+    return False
+
+def is_iteration_complete(model_name: str, n_users: int, iteration: int) -> bool:
+    """Vérifie si une itération est complète : tous les n_users doivent posséder un preds.json valide avec de vrais patchs."""
+    tag = get_agent_model_tag(model_name)
+    agent_dir = Path("agent_env")
+    for u in range(n_users):
+        preds_file = agent_dir / f"agent_env_user_{tag}_{n_users}_{u}_{iteration}" / "preds.json"
+        if not preds_file.exists() or preds_file.stat().st_size == 0 or not has_valid_patches(preds_file):
+            return False
+    return True
+
+def cleanup_failed_iteration_env(model_name: str, n_users: int, iteration: int):
+    """Supprime les dossiers d'environnement SWE-bench incomplets ou sans patch pour cette itération."""
+    tag = get_agent_model_tag(model_name)
+    agent_dir = Path("agent_env")
+    for u in range(n_users):
+        user_dir = agent_dir / f"agent_env_user_{tag}_{n_users}_{u}_{iteration}"
+        if user_dir.exists():
+            preds_path = user_dir / "preds.json"
+            if not preds_path.exists() or preds_path.stat().st_size == 0 or not has_valid_patches(preds_path):
+                shutil.rmtree(user_dir, ignore_errors=True)
+
 def load_checkpoint():
-    """Charge le dernier état d'avancement et restaure les dictionnaires de résultats."""
+    """Charge le dernier état d'avancement et audite la validité de chaque itération."""
     if os.path.exists(CHECKPOINT_FILE):
         try:
             with open(CHECKPOINT_FILE, "r") as f:
@@ -80,14 +126,21 @@ def load_checkpoint():
                 u_int = int(u_str)
                 restored_results[u_int] = {}
                 for it_str, times in iters.items():
-                    restored_results[u_int][int(it_str)] = times
+                    it_int = int(it_str)
+                    if is_iteration_complete(MODEL, u_int, it_int):
+                        restored_results[u_int][it_int] = times
+                    else:
+                        log_message(f"[Checkpoint Audit] Itération {it_int} ({u_int} users) incomplète (preds.json manquants). Écartée du checkpoint pour relance.")
+                        cleanup_failed_iteration_env(MODEL, u_int, it_int)
                     
             restored_delta_t = {}
             for u_str, iters in data.get("delta_t", {}).items():
                 u_int = int(u_str)
                 restored_delta_t[u_int] = {}
                 for it_str, dt in iters.items():
-                    restored_delta_t[u_int][int(it_str)] = dt
+                    it_int = int(it_str)
+                    if it_int in restored_results.get(u_int, {}):
+                        restored_delta_t[u_int][it_int] = dt
 
             return data.get("last_nb_users", -1), data.get("last_iteration", -1), restored_results, restored_delta_t
         except Exception as e:
@@ -103,18 +156,31 @@ def save_checkpoint(nb_users, iteration, results, delta_t_data):
             "last_iteration": iteration,
             "results": results,
             "delta_t": delta_t_data
-        }, f)
+        }, f, indent=2)
     log_message(f"[Checkpoint] Sauvegarde réussie : Modèle={MODEL}, Users={nb_users}, Iteration={iteration}")
 def warmup_gpu(gpu_id, model):
-    print(f"Préchauffage du modèle Ollama sur le GPU {gpu_id}...")
+    print(f"Préchauffage du modèle {ENGINE} sur le GPU {gpu_id}...")
+    port = 53100 + int(gpu_id)
     try:
-        url = f"http://localhost:{53100 + int(gpu_id)}/api/generate"
-        response = requests.post(url, json={
-            "model": model,
-            "prompt": "warmup: Are you ready to run (yes/no)?",
-            "stream": False
-        }, timeout=300) # Ajout d'un timeout (5 min) car le chargement VRAM peut être long
-        response.raise_for_status() # Vérifie que la requête a réussi (code 200)
+        if ENGINE == "vllm":
+            # API OpenAI-compatible pour vLLM
+            url = f"http://localhost:{port}/v1/completions"
+            payload = {
+                "model": model,
+                "prompt": "warmup: Are you ready to run (yes/no)?",
+                "max_tokens": 10
+            }
+        else: 
+            # API Native pour Ollama
+            url = f"http://localhost:{port}/api/generate"
+            payload = {
+                "model": model,
+                "prompt": "warmup: Are you ready to run (yes/no)?",
+                "stream": False
+            }
+            
+        response = requests.post(url, json=payload, timeout=300)
+        response.raise_for_status() 
         print(f"Modèle chargé en VRAM sur le GPU {gpu_id} !")
         return gpu_id, True
     except Exception as e:
@@ -144,8 +210,7 @@ async def simulate_user(user_id, model, hosts, delta_t_collector,nb_users,n):
     delta_ts = []
     start = time.time()
     i = 0
-    clients = [AsyncClient(host=f"http://{h}") for h in hosts]
-    nb_hosts = len(clients)
+    nb_hosts = len(hosts)
 
    
     delta_t = np.random.exponential(1 / lamb)
@@ -155,7 +220,6 @@ async def simulate_user(user_id, model, hosts, delta_t_collector,nb_users,n):
 
 
     host_idx = user_id % nb_hosts
-    client = clients[host_idx]
 
     delta_t_collector[user_id] = delta_ts
 
@@ -163,10 +227,10 @@ async def simulate_user(user_id, model, hosts, delta_t_collector,nb_users,n):
         try:
             logs_dir = os.path.join('logs', 'issue_solver')
             os.makedirs(logs_dir, exist_ok=True)
-            out_path = os.path.join(logs_dir, f'user_{model}_{nb_users}_{user_id}_{n}.stdout.log')
-            err_path = os.path.join(logs_dir, f'user_{model}_{nb_users}_{user_id}_{n}.stderr.log')
-            agent_env_path = os.path.join('agent_env', f'agent_env_user_{MODEL}_{nb_users}_{user_id}_{n}')
-
+            safe_m = model.replace('/', '_').replace(':', '-')
+            out_path = os.path.join(logs_dir, f'user_{safe_m}_{nb_users}_{user_id}_{n}.stdout.log')
+            err_path = os.path.join(logs_dir, f'user_{safe_m}_{nb_users}_{user_id}_{n}.stderr.log')
+            agent_env_path = os.path.join('agent_env', f'agent_env_user_{safe_m}_{nb_users}_{user_id}_{n}')
             os.makedirs(agent_env_path, exist_ok=True)
             cmd = [ sys.executable, ISSUE_SOLVER_PATH, '--user-id', str(user_id), '--host', f'http://{hosts[host_idx]}','--n_users', str(nb_users), '--iter', str(n) ]
             if SYNC_ISSUE_SOLVER:
@@ -227,23 +291,28 @@ async def benchmark(config_path, users_list):
     print("--- Préchauffage de tous les GPU terminé ---")
 
     for n_users in users_list:
-        # Si on a déjà entièrement terminé ce palier d'utilisateurs, on le passe
-        if n_users < last_u:
-            log_message(f"=== Palier {n_users} utilisateurs déjà complété. Passage au suivant. ===")
-            continue
-
-        # On restaure les données de l'itération en cours si elle a crashé au milieu
         save_times = results.get(n_users, {})
         save_delta_t = delta_t_data.get(n_users, {})
 
+        # Palier entièrement validé si les N itérations possèdent chacune tous leurs fichiers preds.json
+        all_tier_iters_done = all(
+            (i in save_times or str(i) in save_times) and is_iteration_complete(MODEL, n_users, i)
+            for i in range(N)
+        )
+        if all_tier_iters_done:
+            log_message(f"=== Palier {n_users} utilisateurs déjà validé à 100% ({N}/{N} itérations avec preds.json). Passage au suivant. ===")
+            continue
+
         for i in range(N):
-            # Si on est sur le palier qui a planté, on passe les itérations déjà faites
-            if n_users == last_u and i <= last_i:
-                log_message(f"Skipping {n_users} utilisateurs, itération {i} (déjà réalisée).")
+            # Si cette itération est déjà validée dans le checkpoint ET possède tous ses preds.json, on la passe
+            if (i in save_times or str(i) in save_times) and is_iteration_complete(MODEL, n_users, i):
+                log_message(f"Skipping {n_users} utilisateurs, itération {i} (déjà validée avec succès : {n_users}/{n_users} preds.json).")
                 continue
 
             log_message(f"\n=== Benchmark avec {n_users} utilisateurs for iteration {i} ===")
-            run_back_bash_script("measure/scripts/script_start_tx.sh", str(n_users), MODEL, str(i))
+            # Nettoyer les résidus ou dossiers incomplets d'une tentative précédente
+            cleanup_failed_iteration_env(MODEL, n_users, i)
+            run_back_bash_script("measure/scripts/script_start_tx.sh", str(n_users), SAFE_MODEL, str(i))
 
             tasks = []
             delta_t_collector = {}
@@ -255,19 +324,24 @@ async def benchmark(config_path, users_list):
 
             run_front_bash_script("measure/scripts/script_stop_tx.sh")
             
-            # Enregistrement local de l'itération
-            save_times[i] = all_times
-            save_delta_t[i] = [dt for user in delta_t_collector for dt in delta_t_collector[user]]
+            # Validation de l'intégrité de l'itération avant enregistrement
+            if is_iteration_complete(MODEL, n_users, i):
+                # Enregistrement local de l'itération
+                save_times[i] = all_times
+                save_delta_t[i] = [dt for user in delta_t_collector for dt in delta_t_collector[user]]
 
-            # Mise à jour globale
-            results[n_users] = save_times
-            delta_t_data[n_users] = save_delta_t
+                # Mise à jour globale
+                results[n_users] = save_times
+                delta_t_data[n_users] = save_delta_t
 
-            # --- CHECKPOINTING ET SAUVEGARDE A CHAQUE ITERATION ---
-            save_checkpoint(n_users, i, results, delta_t_data)
-            save_intermediate_raw_latencies(results)
+                # --- CHECKPOINTING ET SAUVEGARDE A CHAQUE ITERATION ---
+                save_checkpoint(n_users, i, results, delta_t_data)
+                save_intermediate_raw_latencies(results)
+                log_message(f"✅ Itération {i} ({n_users} utilisateurs) validée avec succès ({n_users}/{n_users} preds.json).")
+            else:
+                log_message(f"⚠️ AVERTISSEMENT : L'itération {i} ({n_users} utilisateurs) n'a pas produit tous les preds.json attendus. Elle ne sera pas enregistrée dans le checkpoint.")
 
-        log_message(f"Completed {n_users} users, total requests: {len(all_times)}")
+        log_message(f"Completed {n_users} users")
         await asyncio.sleep(5)
 
     return results, delta_t_data
@@ -328,7 +402,7 @@ def plot_latency_and_efficiency(results):
     os.makedirs("./measure/data", exist_ok=True)
 
     # Enregistrement du fichier CSV
-    csv_path = f"./measure/data/latency_efficiency_data_{MODEL}.csv"
+    csv_path = f"./measure/data/latency_efficiency_data_{SAFE_MODEL}.csv"
     df.to_csv(csv_path, index=False)
     print(f"Données enregistrées sous {csv_path}")
     raw_data = []
@@ -338,7 +412,7 @@ def plot_latency_and_efficiency(results):
 
     df_raw = pd.DataFrame(raw_data)
     print(df_raw)
-    raw_csv_path = f"./measure/data/raw_latencies_{MODEL}.csv"
+    raw_csv_path = f"./measure/data/raw_latencies_{SAFE_MODEL}.csv"
     df_raw.to_csv(raw_csv_path, index=False)
     print(f"Données brutes enregistrées sous {raw_csv_path}")
     # --- Création des graphiques ---
@@ -368,8 +442,8 @@ def plot_latency_and_efficiency(results):
     ax2.legend()
 
     plt.tight_layout()
-    plt.savefig(f"./measure/data/latency_efficiency_{MODEL}.png")
-    print(f"Graphiques enregistrés sous ./measure/data/latency_efficiency_{MODEL}.png")
+    plt.savefig(f"./measure/data/latency_efficiency_{SAFE_MODEL}.png")
+    print(f"Graphiques enregistrés sous ./measure/data/latency_efficiency_{SAFE_MODEL}.png")
 
 
 # --- MAIN ---
